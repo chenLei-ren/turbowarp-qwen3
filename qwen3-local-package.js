@@ -27,10 +27,13 @@
   var WLLAMA_ESM_URL = 'https://cdn.jsdmirror.com/npm/@wllama/wllama@4.0.0/esm/index.js';
   var WASM_CDN = 'https://cdn.jsdmirror.com/npm/@wllama/wllama@4.0.0/esm/wasm/wllama.wasm';
 
-  // 模型默认从 hf-mirror 国内镜像下载（Qwen3-0.6B Q4_K_M，约 462MB）。
-  // 注意：wllama 默认对大文件开多连接，会触发 hf-mirror 429，故 loadModel 里强制 connections:1。
-  // 首次下载后 wllama 缓存到浏览器 IndexedDB/OPFS，之后离线可用。
-  var DEFAULT_MODEL_URL = 'https://hf-mirror.com/lmstudio-community/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf';
+  // 模型默认从【魔搭 ModelScope 国内镜像】下载（Qwen3-0.6B Q4_K_M，约 462MB）。
+  // 为什么不用 hf-mirror：它对大文件下载限流严格（HTTP 429），多次测试后必被封。
+  // 魔搭走国内 CDN（cdn-lfs-cn-*.modelscope.cn），不限流、支持 Range、CORS 为 *，更稳。
+  // 直链会 302 到带签名/时效的 CDN 地址，浏览器自动跟随。
+  // 用 resolve 直链形式（/models/.../resolve/master/...），不走 /api/v1 端点——
+  // 后者是魔搭匿名 API，有频率限制（429），resolve 直链无此限制。
+  var DEFAULT_MODEL_URL = 'https://modelscope.cn/models/lmstudio-community/Qwen3-0.6B-GGUF/resolve/master/Qwen3-0.6B-Q4_K_M.gguf';
 
   // ---------- 内部状态 ----------
   var wllama = null;          // Wllama 实例
@@ -39,6 +42,7 @@
   var status = '未加载';
   var progress = 0;           // 0-100
   var lastError = '';
+  var enableThinking = false; // Qwen3 思考模式：默认关闭（语音助手场景下思考会拖慢并污染朗读）
 
   function setStatus(s) { status = s; }
   function safeString(v) {
@@ -80,6 +84,15 @@
         color1: '#8E5BE0',
         color2: '#6A3FB4',
         color3: '#4A2A85',
+        menus: {
+          thinkingMode: {
+            acceptReporters: true,
+            items: [
+              { text: '开启（回答更完整，但更慢）', value: 'on' },
+              { text: '关闭（更快，适合朗读）', value: 'off' }
+            ]
+          }
+        },
         blocks: [
           {
             opcode: 'loadModel',
@@ -88,6 +101,23 @@
             arguments: {
               URL: { type: Scratch.ArgumentType.STRING, defaultValue: DEFAULT_MODEL_URL }
             }
+          },
+          {
+            opcode: 'setThinking',
+            blockType: Scratch.BlockType.COMMAND,
+            text: '设置思考模式 [MODE]',
+            arguments: {
+              MODE: {
+                type: Scratch.ArgumentType.STRING,
+                defaultValue: 'off',
+                menu: 'thinkingMode'
+              }
+            }
+          },
+          {
+            opcode: 'isThinking',
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: '思考模式已开启？'
           },
           {
             opcode: 'ask',
@@ -104,6 +134,22 @@
             arguments: {
               TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: '讲个短故事' },
               CB: { type: Scratch.ArgumentType.STRING, defaultValue: '' }
+            }
+          },
+          {
+            opcode: 'speak',
+            blockType: Scratch.BlockType.COMMAND,
+            text: '朗读 [TEXT]（浏览器语音，等读完）',
+            arguments: {
+              TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: '你好，我是你的语音助手' }
+            }
+          },
+          {
+            opcode: 'askAndSpeak',
+            blockType: Scratch.BlockType.REPORTER,
+            text: '问 AI 并朗读 [TEXT]',
+            arguments: {
+              TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: '用一句话介绍你自己' }
             }
           },
           {
@@ -138,6 +184,14 @@
     // 加载模型。Scratch 会等待返回的 Promise 完成。
     async loadModel(args) {
       var url = safeString(args.URL).trim() || DEFAULT_MODEL_URL;
+      // file://（双击 HTML）下 wllama 的内部 Worker 无法初始化（浏览器 opaque origin 硬限制），
+      // 会永久卡在"载入引擎"。提前检测并给出明确指引，避免用户无谓等待。
+      if (typeof location !== 'undefined' && location.protocol === 'file:') {
+        lastError = '双击打开的 HTML（file://）无法运行本地模型引擎';
+        setStatus('请用「一键启动.bat」打开，不要双击 HTML');
+        console.error('[Qwen3 Local] file:// protocol is not supported by wllama Worker; run via http://localhost instead.');
+        return;
+      }
       try {
         var engine = await getWllama();
         if (engine.isModelLoaded()) {
@@ -147,17 +201,40 @@
         progress = 0;
         messages = [];
 
-        setStatus('正在从镜像下载模型…');
-        var loadOpts = {
-          connections: 1, // 关键：单连接，避免 hf-mirror 多连接分段触发 429
-          progressCallback: function (opts) {
-            if (opts.total > 0) {
-              progress = Math.round((opts.loaded / opts.total) * 100);
-            }
+        // 关键：不用 wllama 的 loadModelFromUrl。
+        // 原因：它内部会把 URL 里的 /resolve/ 改成 /raw/（getHFFileSHA256），而魔搭 /raw/
+        // 端点没有 CORS 头；且它下载时强依赖 OPFS（file:// 下被禁）→ 双重失败。
+        // 正解：自己 fetch 带 CORS 的 resolve 直链到内存 Blob，再交给 loadModel([blob])，
+        // 彻底绕开 wllama 的下载器与 OPFS。缺点：无法跨会话缓存，每次运行需重新下载。
+        setStatus('正在下载模型…');
+        var res = await fetch(url, { headers: { 'Accept-Encoding': 'identity' } });
+        if (!res.ok) throw new Error('模型下载失败 HTTP ' + res.status);
+        var total = Number(res.headers.get('content-length') || 0);
+        var reader = res.body && res.body.getReader ? res.body.getReader() : null;
+        var blob;
+        if (reader) {
+          var parts = [];
+          var loaded = 0;
+          while (true) {
+            var chunk = await reader.read();
+            if (chunk.done) break;
+            if (chunk.value) { parts.push(chunk.value); loaded += chunk.value.byteLength; }
+            if (total > 0) progress = Math.min(99, Math.round(loaded / total * 100));
             setStatus('下载模型 ' + progress + '%');
           }
-        };
-        await engine.loadModelFromUrl(url, loadOpts);
+          blob = new Blob(parts, { type: 'application/octet-stream' });
+        } else {
+          var ab = await res.arrayBuffer();
+          blob = new Blob([ab], { type: 'application/octet-stream' });
+        }
+        // 校验 GGUF 魔数，防止下载到错误页（如限流/登录页）
+        var head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+        if (head[0] !== 0x47 || head[1] !== 0x47 || head[2] !== 0x55 || head[3] !== 0x46) {
+          throw new Error('下载内容不是有效的 GGUF 文件（可能被限流或跳转）');
+        }
+        setStatus('模型下载完成，正在载入引擎…');
+        await engine.loadModel([blob]);
+        blob = null; // 允许 GC 回收这份内存副本，模型已进入 wasm 堆
         progress = 100;
         setStatus('模型已就绪：' + url.split('/').pop());
       } catch (e) {
@@ -178,7 +255,9 @@
           max_tokens: 256,
           temperature: 0.7,
           top_p: 0.9,
-          top_k: 40
+          top_k: 40,
+          // 思考模式由「设置思考模式」积木控制；关闭可避免思考 token 挤占额度并污染朗读
+          chat_template_kwargs: { enable_thinking: enableThinking }
         });
         var answer = resp.choices && resp.choices[0] && resp.choices[0].message
           ? resp.choices[0].message.content : '';
@@ -207,7 +286,8 @@
           messages: messages,
           max_tokens: 256,
           temperature: 0.7,
-          stream: true
+          stream: true,
+          chat_template_kwargs: { enable_thinking: enableThinking }
         });
         for await (var chunk of chunks) {
           var delta = '';
@@ -231,9 +311,61 @@
       }
     }
 
+    // 浏览器内置语音合成（嘴巴）。返回 Promise，Scratch 会等朗读结束再继续。
+    speak(args) {
+      var text = safeString(args.TEXT);
+      try {
+        if (typeof speechSynthesis === 'undefined' || typeof SpeechSynthesisUtterance === 'undefined') {
+          setStatus('此浏览器不支持语音合成');
+          return Promise.resolve();
+        }
+        speechSynthesis.cancel();
+        var u = new SpeechSynthesisUtterance(text);
+        u.lang = 'zh-CN';
+        u.rate = 1;
+        u.pitch = 1;
+        // 尽量挑一个中文音色；没有就用浏览器默认
+        var voices = speechSynthesis.getVoices() || [];
+        var zh = null;
+        for (var i = 0; i < voices.length; i++) {
+          if (/^zh|^cmn/i.test(voices[i].lang)) { zh = voices[i]; break; }
+        }
+        if (zh) u.voice = zh;
+        return new Promise(function (resolve) {
+          u.onend = resolve;
+          u.onerror = resolve;
+          // 有些浏览器首句 voices 未加载完，兜底超时避免卡死
+          var done = false;
+          var finish = function () { if (!done) { done = true; resolve(); } };
+          u.onend = finish;
+          u.onerror = finish;
+          setTimeout(finish, Math.max(3000, text.length * 300));
+          try { speechSynthesis.speak(u); } catch (e) { finish(); }
+        });
+      } catch (e) {
+        setStatus('朗读失败：' + String(e && e.message || e));
+        return Promise.resolve();
+      }
+    }
+
+    // 问 AI 并直接朗读答案，语音助手的核心积木
+    async askAndSpeak(args) {
+      var answer = await this.ask(args);
+      if (answer && answer.charAt(0) !== '（') {
+        await this.speak({ TEXT: answer });
+      }
+      return answer;
+    }
+
     isLoaded() { return isLoaded(); }
     getStatus() { return status; }
     getProgress() { return progress; }
+    setThinking(args) {
+      var m = safeString(args.MODE).trim().toLowerCase();
+      enableThinking = (m === 'on' || m === 'true' || m === '1' || m === '开启');
+      setStatus('思考模式已' + (enableThinking ? '开启' : '关闭'));
+    }
+    isThinking() { return enableThinking; }
     clearChat() { messages = []; setStatus('对话历史已清空'); }
     async unload() {
       if (wllama) {
