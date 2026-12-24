@@ -97,6 +97,31 @@
     });
   }
 
+  // 解析模型地址：优先单文件；若默认地址不可用（如 GitHub 网页上传限 25MB，
+  // 只能传分卷），自动 fetch .001 + .002 合并成 Blob URL 再交给 Vosk。
+  async function resolveModelUrl() {
+    var direct = absUrl(modelUrl);
+    try {
+      var head = await fetch(direct, { method: 'HEAD' });
+      if (head.ok) return direct;
+    } catch (e) {}
+    if (modelUrl === DEFAULT_MODEL_URL) {
+      var base = absUrl(DEFAULT_MODEL_URL);
+      try {
+        setStatus('正在合并分卷模型（.001 + .002）…');
+        var rs = await Promise.all([fetch(base + '.001'), fetch(base + '.002')]);
+        if (!rs[0].ok || !rs[1].ok) throw new Error('分卷 HTTP 错误');
+        var bs = await Promise.all([rs[0].blob(), rs[1].blob()]);
+        var merged = new Blob([bs[0], bs[1]], { type: 'application/gzip' });
+        setStatus('分卷合并完成，正在载入模型…');
+        return URL.createObjectURL(merged);
+      } catch (e) {
+        console.warn('[Vosk ASR] 分卷合并失败，将尝试原地址:', e);
+      }
+    }
+    return direct;
+  }
+
   async function ensureModel() {
     if (model) return model;
     if (modelPromise) return modelPromise;
@@ -104,7 +129,8 @@
       setStatus('正在加载 Vosk 运行时…');
       await loadScript(absUrl(RUNTIME_URL));
       setStatus('正在加载中文语音识别模型（首次约 42MB）…');
-      model = await globalThis.Vosk.createModel(absUrl(modelUrl));
+      var url = await resolveModelUrl();
+      model = await globalThis.Vosk.createModel(url);
       setStatus('识别模型已就绪');
       return model;
     })().catch(function (e) {
